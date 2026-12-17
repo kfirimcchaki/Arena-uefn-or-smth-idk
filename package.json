@@ -1,0 +1,14 @@
+{
+  "name": "arena-ue-forge",
+  "version": "1.0.0",
+  "description": "Arena UE Forge — a web platform that runs Unreal Engine 5.9 workflows remotely: per-agent workspaces, real UE 5.9 project/asset generation, job queue, remote runners, and Unreal MCP integration.",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "runner": "node runner/ue-runner.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

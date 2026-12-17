@@ -1,0 +1,14 @@
+{
+  "name": "projectile-balance-pass",
+  "description": "Agent workflow: scaffold a UE 5.9 projectile project, generate a projectile pack, and run the editor spawn demo. Copy to a workspace and run via POST /api/workflows/run or the Jobs UI.",
+  "template": "projectile-lab",
+  "params": {
+    "name": "ProjectileBalance",
+    "template": "projectile-arena",
+    "features": ["mcp", "python", "niagara", "web-target"],
+    "assetType": "projectile",
+    "damage": 35,
+    "speed": 4200,
+    "script": "Content/Python/forge_projectile_lab.py"
+  }
+}

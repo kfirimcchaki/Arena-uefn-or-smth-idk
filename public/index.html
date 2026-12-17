@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Arena UE Forge — Unreal Engine 5.9 remote workflows for agents</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,2 30,16 16,30 2,16' fill='%2300e5ff'/%3E%3Cpolygon points='16,8 24,16 16,24 8,16' fill='%230b0e14'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/public/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/">
+      <span class="brand-mark">◆</span>
+      <span class="brand-name">Arena <b>UE Forge</b></span>
+      <span class="brand-tag">UE 5.9</span>
+    </a>
+    <nav id="nav">
+      <a href="#/" data-route="/">Overview</a>
+      <a href="#/workspaces" data-route="/workspaces">Workspaces</a>
+      <a href="#/factory" data-route="/factory">Project Factory</a>
+      <a href="#/studio" data-route="/studio">Asset Studio</a>
+      <a href="#/workflows" data-route="/workflows">Workflows</a>
+      <a href="#/jobs" data-route="/jobs">Jobs</a>
+      <a href="#/runners" data-route="/runners">Runners</a>
+      <a href="#/play" data-route="/play">Play</a>
+      <a href="#/api" data-route="/api">Agent API</a>
+      <a href="#/engine" data-route="/engine">Get UE 5.9</a>
+    </nav>
+    <div class="top-status" id="top-status">connecting…</div>
+  </header>
+
+  <main id="app" class="app"></main>
+
+  <footer class="footer">
+    <span>Arena UE Forge — real UE 5.9 projects &amp; assets, generated remotely for <a href="https://arena.ai" target="_blank" rel="noopener">Arena.ai</a> agents and their users.</span>
+    <span class="dim">Unreal® is a trademark of Epic Games, Inc. Engine source fetched from the public <code>UnrealEngine/UnrealEngine</code> repo under the Dec 2026 EULA.</span>
+  </footer>
+
+  <div id="toasts" class="toasts"></div>
+  <script type="module" src="/public/app.js"></script>
+</body>
+</html>
