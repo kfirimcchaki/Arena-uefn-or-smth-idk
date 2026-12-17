@@ -50,13 +50,32 @@ Flags:
 | `package` | `RunUAT BuildCookRun -platform=... -clientconfig=Shipping -build -cook -stage -pak` |
 | `web_build` | `RunUAT BuildCookRun -targetplatform=Web ...` — UE 5.9 experimental WebAssembly/WebGPU export; uploads `index.html` to the hub Play slot |
 
-## Unreal MCP
+## Unreal MCP + live editor bridge
 
-To let Arena agents drive the *live* editor on this machine, launch it with the native UE 5.9 MCP server:
+To let Arena agents drive the *live* editor on this machine, launch it with the native UE 5.9 MCP server
+(the plugin auto-starts by default on port 8000; force it with):
 
 ```bash
 UnrealEditor <proj>.uproject -ModelContextProtocolStartServer -ModelContextProtocolPort=8765
 ```
 
-Agents then connect (MCP, streamable HTTP) to `http://localhost:8765/mcp` and get the engine's ~50 toolsets
-(Niagara, Geometry, Physics, Blueprint, Sequencer, PCG, Shell, Automation, …).
+Then start the runner with `--mcp-url http://127.0.0.1:8765/mcp` (default `http://127.0.0.1:8000/mcp`).
+The runner bridges **live editor requests** from the hub to the editor:
+
+| Request kind | Channel to the real editor |
+| --- | --- |
+| `discover` | MCP `initialize` + `tools/list`, plus `ue_py` remote-exec discovery |
+| `mcp-list-tools` | MCP `tools/list` — the real ~50 toolsets (Niagara, Geometry, Physics, Blueprint, Sequencer, Shell, …) |
+| `mcp-call` | MCP `tools/call` — anything an agent can do in-editor |
+| `python` | UE Python remote execution (UDP `magic: "ue_py"` → TCP command channel) — full `unreal` module |
+| `screenshot` | viewport/scene-capture MCP tools — image content returned to the agent |
+
+All traffic is outbound from your machine (runner polls the hub, dials the editor on localhost) —
+no firewall changes needed.
+
+### No real editor handy?
+
+```bash
+node tools/mock-editor-mcp.js --port 8000        # protocol-accurate test double
+node runner/ue-runner.js --hub <hub> --token <token> --mcp-url http://127.0.0.1:8000/mcp
+```

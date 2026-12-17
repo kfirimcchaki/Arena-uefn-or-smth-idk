@@ -8,7 +8,8 @@ This repo is a working web platform that turns *this repository* into a UE 5.9 c
 - ✨ **Asset Studio** — real importable assets: **USD (`.usda`)** and **glTF 2.0** procedural meshes (projectile darts, icospheres, cones…), material + **Niagara** recipes consumed by the generated `forge_materials.py`, Verse snippets for UEFN-flavored work.
 - 🔄 **Workflows & jobs** — composable pipelines (`generate_project → generate_asset → run_ue_python → package → web_build`) with per-workspace history, streaming logs, and artifact downloads.
 - 🧑‍🚀 **Per-agent workspaces** — every agent/user gets isolated projects, assets, jobs and an API key (`X-Workspace-Key`).
-- ⚙️ **Remote runners** — `runner/ue-runner.js` pairs any machine that has UE 5.9 installed with the hub and executes jobs with real `UnrealEditor-Cmd` / `RunUAT`. A built-in **mock runner** simulates the same command lines so the whole pipeline is demoable with zero setup.
+- 🔴 **Live Editor bridge** — drive the **real, running Unreal Editor 5.9** remotely: MCP tool calls (`tools/list` / `tools/call` on the editor's native `http://localhost:8000/mcp` server), **Python executed inside the live editor** over UE's `ue_py` remote-execution protocol, and **viewport screenshots** back to the agent. Sessions, console and captures are in the **Live Editor** tab.
+- ⚙️ **Remote runners** — `runner/ue-runner.js` pairs any machine that has UE 5.9 installed with the hub and executes jobs with real `UnrealEditor-Cmd` / `RunUAT`, and bridges the live editor. A built-in **mock runner** plus a protocol-accurate **mock editor** (`tools/mock-editor-mcp.js`) simulate the same command lines/protocols so the whole pipeline is demoable with zero setup.
 - 🤖 **Unreal MCP** — generated projects enable UE 5.9's native *Unreal MCP* plugin (`ModelContextProtocol`, endpoint `http://localhost:<port>/mcp`) plus the ~50 engine toolsets, so agents can drive the live editor too.
 - 🌐 **Play slot** — hosts UE 5.9 **WebAssembly/WebGPU** web builds (5.9 experimental) in the browser.
 
@@ -23,13 +24,20 @@ node server.js          # → http://localhost:3000  (zero npm dependencies, Nod
 3. **Workflows** → run *Projectile Lab* or *Web Ship* → watch it execute in **Jobs** (mock runner) — or attach a **Runner** for real engine execution.
 4. **Play** → run web builds in the browser.
 
-### Attach a real UE 5.9 machine
+### Attach a real UE 5.9 machine (and its live editor)
 
 ```bash
-# register on the hub (Runners tab) to get a token, then:
+# 1. open your project in the real editor (Unreal MCP is on by default in 5.9):
+UnrealEditor MyProject.uproject -ModelContextProtocolStartServer -ModelContextProtocolPort=8765
+
+# 2. register on the hub (Runners tab) to get a token, then:
 node runner/ue-runner.js --hub http://<hub-host>:3000 --token <runner-token> \
-  --engine "/path/to/UE_5.9"
+  --engine "/path/to/UE_5.9" --mcp-url http://127.0.0.1:8765/mcp
 ```
+
+The runner then executes jobs **and** forwards live-editor requests: MCP tool calls, in-editor Python
+(via UE's native remote-execution protocol — `magic: "ue_py"`), and viewport screenshots.
+No inbound ports needed on your machine: the runner polls the hub and dials the editor over localhost.
 
 ### Drive it from an Arena agent
 
@@ -59,9 +67,9 @@ MCP endpoint **`/mcp`**, ~50 agent toolsets, WebAssembly/WebGPU export) were ver
 ## Architecture
 
 ```
-Arena agents / users  ⇄  Arena UE Forge hub (this web app)  ⇄  UE 5.9 runners
-   REST + workspace keys        factory · job queue · workflows        UnrealEditor-Cmd
-                                play slot · agent API                 Unreal MCP · RunUAT
+Arena agents / users  ⇄  Arena UE Forge hub (this web app)  ⇄  UE 5.9 runners  ⇄  live Unreal Editor
+   REST + workspace keys        factory · job queue · workflows        UnrealEditor-Cmd      Unreal MCP /mcp
+                                play slot · agent API · editor bridge  RunUAT · ue_py exec   tools · python · shots
 ```
 
 The engine binary (~100 GB, Epic EULA, GPU build machine) cannot and should not run inside a web sandbox —

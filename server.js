@@ -14,6 +14,10 @@ import { makeZip } from './lib/zip.js';
 import { generateProject, TEMPLATES, FEATURES } from './lib/ueProject.js';
 import { generateAsset, ASSET_TYPES, makeWebBuildPlaceholder } from './lib/ueAssets.js';
 import { WORKFLOW_TEMPLATES, createJob, createJobsFromWorkflow, maybeMockRun, executeSteps } from './lib/workflows.js';
+import {
+  EDITOR_REQUEST_KINDS, createEditorRequest, findEditorRequest, updateEditorRequest,
+  pendingForRunner, editorSessions, markRunnerEditor,
+} from './lib/editorBridge.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -105,13 +109,26 @@ const ENGINE_INFO = {
   mcp: {
     plugin: 'ModelContextProtocol ("Unreal MCP")',
     path: 'Engine/Plugins/Experimental/ModelContextProtocol/ModelContextProtocol.uplugin',
-    transport: 'HTTP (FHttpServerModule) — streamable MCP',
+    transport: 'HTTP (FHttpServerModule) — streamable MCP (POST/GET/DELETE /mcp)',
     endpoint: 'http://localhost:<port>/mcp',
+    defaultPort: 8000,
     defaultUrlPath: '/mcp',
+    protocolVersions: ['2024-11-05', '2025-06-18', '2025-11-25', '2026-07-28'],
+    defaultProtocolVersion: '2025-11-25',
+    sessionHeader: 'Mcp-Session-Id',
     flags: ['-ModelContextProtocolStartServer', '-ModelContextProtocolPort=<n>'],
     originPolicy: 'localhost / 127.0.0.1 / [::1] + configured entries',
+    methods: ['initialize', 'notifications/initialized', 'ping', 'tools/list', 'tools/call', 'resources/list', 'resources/read', 'tasks/get'],
     clientConfig: 'The engine can generate MCP client configs for agents (Python: ModelContextProtocolEngine module, "WriteAll")',
     toolsets: 'Engine/Plugins/Experimental/Toolsets — ~50 toolsets (Niagara, Geometry, Physics, Blueprint, Sequencer, PCG, Automation, Shell, Editor, SceneCapture, MetaSound, MovieRenderPipeline, …). AllToolsets enables them together; released with 5.9.',
+  },
+  pythonRemoteExecution: {
+    plugin: 'PythonScriptPlugin',
+    protocol: 'UDP multicast control (default group 239.0.0.1:6766) + TCP command channel (editor dials the client)',
+    envelope: '{magic: "ue_py", version: 1, type, source, dest, data}',
+    types: ['ping', 'open_connection', 'close_connection', 'command', 'command_result'],
+    commandData: '{command, unattended, exec_mode: "execute_file"|"execute_statement"|"evaluate_statement"}',
+    client: 'runner/remote_exec.py (Arena UE Forge) — executes code in the LIVE editor',
   },
   webExport: {
     status: 'Experimental (5.9)',
@@ -321,6 +338,65 @@ const server = http.createServer(async (req, res) => {
       return res.end(zip);
     }
 
+    // ---- live editor bridge (real Unreal Editor via runners) ----
+    if (p === '/api/editor/sessions' && method === 'GET') {
+      return json(res, 200, editorSessions());
+    }
+    if (p === '/api/editor/kinds' && method === 'GET') {
+      return json(res, 200, EDITOR_REQUEST_KINDS);
+    }
+    if (p === '/api/editor/requests' && method === 'GET') {
+      const db = getDB();
+      const wsFilter = url.searchParams.get('workspace');
+      let list = db.editorRequests.filter((r) => !wsFilter || r.workspaceId === wsFilter);
+      return json(res, 200, list.slice().reverse());
+    }
+    if (p === '/api/editor/request' && method === 'POST') {
+      const body = await readBody(req);
+      const kind = body.kind || 'discover';
+      if (!EDITOR_REQUEST_KINDS.some((k) => k.id === kind)) return json(res, 400, { error: `unknown kind "${kind}"` });
+      const reqRec = createEditorRequest({
+        runnerId: body.runnerId || null,
+        kind,
+        payload: body.payload || {},
+        workspaceId: body.workspaceId || null,
+        createdBy: body.apiKey ? 'api' : 'ui',
+      });
+      return json(res, 201, reqRec);
+    }
+    if (p.match(/^\/api\/editor\/requests\/[^/]+$/) && method === 'GET') {
+      const r = findEditorRequest(p.split('/')[4]);
+      return r ? json(res, 200, r) : notFound(res);
+    }
+    if (p === '/api/runner/editor-requests' && method === 'GET') {
+      const r = findRunnerByToken(req.headers['x-runner-token']);
+      if (!r) return json(res, 401, { error: 'bad runner token' });
+      const requests = pendingForRunner(r.id);
+      for (const reqRec of requests) {
+        reqRec.status = 'running';
+        reqRec.startedAt = now();
+        reqRec.runnerId = r.id;
+      }
+      save();
+      return json(res, 200, { requests });
+    }
+    if (p.match(/^\/api\/runner\/editor-requests\/[^/]+\/result$/) && method === 'POST') {
+      const r = findRunnerByToken(req.headers['x-runner-token']);
+      if (!r) return json(res, 401, { error: 'bad runner token' });
+      const reqRec = findEditorRequest(p.split('/')[4]);
+      if (!reqRec) return notFound(res);
+      const body = await readBody(req);
+      updateEditorRequest(reqRec.id, {
+        status: body.status || 'succeeded',
+        result: body.result ?? null,
+        error: body.error ?? null,
+        runnerId: r.id,
+        startedAt: reqRec.startedAt || now(),
+        finishedAt: now(),
+      });
+      return json(res, 200, findEditorRequest(reqRec.id));
+    }
+
     // ---- runners ----
     if (p === '/api/runners' && method === 'GET') {
       const db = getDB();
@@ -334,8 +410,11 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/runner/heartbeat' && method === 'POST') {
       const r = findRunnerByToken(req.headers['x-runner-token']);
       if (!r) return json(res, 401, { error: 'bad runner token' });
+      const body = await readBody(req);
       r.lastHeartbeat = now();
       r.status = 'online';
+      if (body && body.editor !== undefined) r.lastEditor = body.editor;
+      if (body && body.mcpUrl) r.mcpUrl = body.mcpUrl;
       save();
       return json(res, 200, { ok: true });
     }

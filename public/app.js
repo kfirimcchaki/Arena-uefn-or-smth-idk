@@ -489,17 +489,18 @@ function pageRunners() {
   <div class="section-title"><h2>Runner CLI</h2><span class="sub">run this on any machine with UE 5.9 installed</span></div>
   <div class="card">
     <div class="code"># 1. get UE 5.9 (Epic Games Launcher, or source: git clone --depth 1 https://github.com/UnrealEngine/UnrealEngine.git)
-# 2. fetch this repo's runner and point it at the hub + your engine:
+# 2. open your project in the editor, with Unreal MCP enabled (auto in 5.9):
+#      UnrealEditor MyProject.uproject -ModelContextProtocolStartServer -ModelContextProtocolPort=8765
+# 3. fetch this repo's runner and point it at the hub + your engine + the editor's MCP endpoint:
 node runner/ue-runner.js \\
   --hub ${location.origin} \\
   --token &lt;runner-token-from-above&gt; \\
-  --engine "/path/to/UE_5.9"
+  --engine "/path/to/UE_5.9" \\
+  --mcp-url http://127.0.0.1:8765/mcp
 
-# the runner polls for jobs, writes project trees, executes:
-#   UnrealEditor-Cmd &lt;project&gt;.uproject -run=pythonscript -script=...   (editor Python)
-#   RunUAT BuildCookRun ...                                              (package)
-#   RunUAT BuildCookRun -targetplatform=Web ...                          (UE 5.9 web export)
-# and streams logs + artifacts back to the hub.</div>
+# the runner now does BOTH:
+#   • executes jobs: UnrealEditor-Cmd -run=pythonscript / RunUAT BuildCookRun / web export
+#   • bridges the LIVE editor: MCP tools/call, ue_py remote Python, viewport screenshots</div>
     <div class="pill-note"><b>Unreal MCP:</b> the runner can also launch the editor with
     <code>-ModelContextProtocolStartServer -ModelContextProtocolPort=8765</code> so Arena agents drive the live editor over
     <code>http://localhost:8765/mcp</code> (the native UE 5.9 MCP endpoint).</div>
@@ -575,6 +576,149 @@ async function mountPlay(query) {
   load();
 }
 
+function pageEditor() {
+  return `
+  <div class="section-title"><h2>Live Editor</h2><span class="sub">drive the REAL Unreal Editor 5.9 remotely — MCP tools, in-editor Python, viewport screenshots</span></div>
+  <div class="pill-note">A runner with <code>--mcp-url</code> bridges to the editor on its machine:
+  <b>Unreal MCP</b> (<code>http://localhost:8000/mcp</code>, streamable HTTP JSON-RPC) and <b>Python remote execution</b>
+  (the <code>ue_py</code> UDP protocol). Requests below are queued to the hub, forwarded by the runner, and answered by the live editor.</div>
+
+  <div class="section-title"><h2>Editor sessions</h2><span class="sub">runners reporting a live editor</span>
+    <button class="btn small" id="ed-refresh">↻ refresh</button></div>
+  <div class="grid cols-3" id="ed-sessions">loading…</div>
+
+  <div class="section-title"><h2>Command console</h2><span class="sub">everything an agent can do in-editor</span></div>
+  <div class="grid cols-2">
+    <div class="card">
+      <h3>Run Python in the editor</h3>
+      <p class="dim" style="margin-bottom:8px">Executed inside the live editor via UE remote execution — full <code>unreal</code> module available.</p>
+      <textarea class="mono" id="ed-py" style="min-height:130px">import unreal
+print("hello from the Arena agent")
+print("engine:", unreal.SystemLibrary.get_engine_version())</textarea>
+      <div class="btn-row" style="margin-top:10px"><button class="btn primary" id="ed-run-py">▶ Run in editor</button></div>
+    </div>
+    <div class="card">
+      <h3>Call an MCP tool</h3>
+      <div class="field"><label>Tool</label><select id="ed-tool"><option value="">— run "discover" or "list tools" first —</option></select></div>
+      <div class="field"><label>Arguments (JSON)</label><textarea class="mono" id="ed-args" style="min-height:80px">{}</textarea></div>
+      <div class="btn-row">
+        <button class="btn" id="ed-discover">🔍 Discover editor</button>
+        <button class="btn" id="ed-list-tools">🧰 List tools</button>
+        <button class="btn primary" id="ed-call-tool">⚡ Call tool</button>
+        <button class="btn" id="ed-screenshot">📷 Screenshot</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="ed-result"></div>
+
+  <div class="section-title"><h2>Request history</h2><span class="sub">latest first</span></div>
+  <div class="card" style="overflow:auto">
+    <table class="table">
+      <thead><tr><th>Request</th><th>Kind</th><th>Status</th><th>Runner</th><th>Time</th><th></th></tr></thead>
+      <tbody id="ed-history">loading…</tbody>
+    </table>
+  </div>`;
+}
+
+function renderEditorResult(req) {
+  const box = $('#ed-result');
+  if (!box) return;
+  const r = req.result || {};
+  let media = '';
+  const contents = (r.response && r.response.content) || (r.probe && r.probe.tools ? [] : []);
+  for (const c of contents) {
+    if (c.type === 'image') {
+      media += `<img src="data:${c.mimeType || 'image/png'};base64,${c.data}" style="max-width:100%;border-radius:10px;border:1px solid var(--line);margin:10px 0" alt="editor capture"/>`;
+    }
+  }
+  box.innerHTML = `
+    <div class="section-title"><h2>Result — ${esc(req.kind)}</h2><span class="sub mono">${req.id} · ${esc(req.status)}</span></div>
+    <div class="card">
+      ${req.error ? `<div class="pill-note warn"><b>error:</b> ${esc(req.error)}</div>` : ''}
+      ${media}
+      <div class="terminal" style="max-height:300px">${esc(JSON.stringify(r, null, 2))}</div>
+    </div>`;
+}
+
+async function mountEditor() {
+  const loadSessions = async () => {
+    const sessions = await api('/api/editor/sessions');
+    $('#ed-sessions').innerHTML = sessions.map((s) => {
+      const e = s.editor || {};
+      return `
+      <div class="card">
+        <div class="card-top">
+          <h3>${esc(s.runnerName)}</h3>
+          <span class="status-pill ${e.online ? 'succeeded' : 'canceled'}">${e.online ? 'editor online' : 'no editor'}</span>
+        </div>
+        <div class="kv">
+          <div class="k">MCP</div><div class="mono" style="font-size:12px">${esc(e.url || '—')}</div>
+          <div class="k">protocol</div><div class="mono" style="font-size:12px">${esc(e.protocolVersion || '—')}</div>
+          <div class="k">server</div><div class="mono" style="font-size:12px">${esc((e.serverInfo && e.serverInfo.name) || '—')} ${(e.serverInfo && e.serverInfo.version) || ''}</div>
+          <div class="k">tools</div><div>${e.toolCount ?? (e.tools ? e.tools.length : '—')}</div>
+          <div class="k">remote exec</div><div>${e.remoteExec && e.remoteExec.available ? '🟢 ue_py connected' : '—'}</div>
+        </div>
+      </div>`;
+    }).join('') || '<div class="card"><p>No runners yet — register one in <a href="#/runners">Runners</a> and start <code>ue-runner.js --mcp-url</code>.</p></div>';
+  };
+
+  const loadHistory = async () => {
+    const reqs = await api('/api/editor/requests');
+    $('#ed-history').innerHTML = reqs.slice(0, 30).map((q) => `
+      <tr>
+        <td class="mono" style="font-size:11px">${q.id}</td>
+        <td>${esc(q.kind)}</td>
+        <td><span class="status-pill ${q.status}">${esc(q.status)}</span></td>
+        <td class="mono" style="font-size:11px">${esc(q.runnerId || '—')}</td>
+        <td>${fmtTime(q.createdAt)}</td>
+        <td><button class="btn small" data-ed="${q.id}">View</button></td>
+      </tr>`).join('') || '<tr><td colspan="6" class="dim">No editor requests yet.</td></tr>';
+    $('#ed-history').querySelectorAll('button[data-ed]').forEach((b) => {
+      b.onclick = async () => renderEditorResult(await api(`/api/editor/requests/${b.dataset.ed}`));
+    });
+    // fill tool select from the newest mcp-list-tools result
+    const toolsReq = reqs.find((q) => q.kind === 'mcp-list-tools' && q.result && q.result.tools);
+    if (toolsReq) {
+      const sel = $('#ed-tool');
+      const cur = sel.value;
+      sel.innerHTML = toolsReq.result.tools.map((t) => `<option value="${esc(t.name)}">${esc(t.name)}</option>`).join('');
+      if (cur) sel.value = cur;
+    }
+  };
+
+  const send = async (kind, payload = {}) => {
+    try {
+      let req = await api('/api/editor/request', { method: 'POST', body: JSON.stringify({ kind, payload }) });
+      toast(`editor request ${req.kind} queued`);
+      // poll until done
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 750));
+        req = await api(`/api/editor/requests/${req.id}`);
+        if (['succeeded', 'failed', 'canceled'].includes(req.status)) break;
+      }
+      renderEditorResult(req);
+      loadHistory();
+      loadSessions();
+    } catch (e) { toast(e.message, true); }
+  };
+
+  $('#ed-refresh').onclick = () => { loadSessions(); loadHistory(); };
+  $('#ed-discover').onclick = () => send('discover');
+  $('#ed-list-tools').onclick = () => send('mcp-list-tools');
+  $('#ed-screenshot').onclick = () => send('screenshot');
+  $('#ed-run-py').onclick = () => send('python', { code: $('#ed-py').value });
+  $('#ed-call-tool').onclick = () => {
+    let args = {};
+    try { args = JSON.parse($('#ed-args').value || '{}'); } catch { return toast('arguments must be valid JSON', true); }
+    send('mcp-call', { tool: $('#ed-tool').value, arguments: args });
+  };
+
+  loadSessions();
+  loadHistory();
+  setInterval(() => { if (location.hash.startsWith('#/editor')) loadSessions(); }, 5000);
+}
+
 function pageApi() {
   return `
   <div class="section-title"><h2>Agent API</h2><span class="sub">REST for Arena agents · Unreal MCP for the live editor</span></div>
@@ -606,7 +750,13 @@ GET    /api/jobs/:id/download         .zip of artifacts
 POST   /api/runners/register          {name, enginePath, engineVersion} → runner + token (once)
 GET    /api/runner/jobs               (X-Runner-Token) poll next job
 POST   /api/runner/jobs/:id/result    (X-Runner-Token) {status, logs[], artifacts[]}
-GET    /api/play                      browser-runnable web builds</div>
+GET    /api/play                      browser-runnable web builds
+
+— live editor bridge (the REAL Unreal Editor, via runners) —
+GET    /api/editor/sessions           runners reporting a live editor (MCP + ue_py status)
+GET    /api/editor/kinds              request kinds: discover, mcp-list-tools, mcp-call, python, screenshot
+POST   /api/editor/request            {kind, payload, runnerId?} → queued; runner forwards to the editor
+GET    /api/editor/requests/:id       status + result (screenshot results carry base64 image content)</div>
   </div>
 
   <div class="grid cols-2">
@@ -631,7 +781,13 @@ project = forge.generate_project("PlasmaWars", template="projectile-arena")
 pack    = forge.generate_asset("projectile", name="PlasmaBolt", damage=40)
 job     = forge.run_workflow("projectile-lab", name="balance-test")
 forge.wait(job["id"])
-forge.download_project(project["id"], "PlasmaWars-UE5.9.zip")</div>
+
+# drive the LIVE Unreal Editor remotely:
+forge.editor_discover()
+forge.run_python_in_editor('import unreal\\nprint(unreal.SystemLibrary.get_engine_version())')
+forge.call_editor_tool("EditorToolset.spawn_actor",
+                       {"class": "ForgeProjectile", "location": [200, 0, 120]})
+shot = forge.editor_screenshot()   # base64 PNG from the real viewport</div>
     </div>
   </div>
 
@@ -717,6 +873,7 @@ const routes = {
   '/workflows': { page: pageWorkflows, mount: mountWorkflows },
   '/jobs': { page: pageJobs, mount: mountJobs },
   '/runners': { page: pageRunners, mount: mountRunners },
+  '/editor': { page: pageEditor, mount: mountEditor },
   '/play': { page: pagePlay, mount: mountPlay },
   '/api': { page: pageApi },
   '/engine': { page: pageEngine },

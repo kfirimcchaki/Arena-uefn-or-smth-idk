@@ -101,6 +101,55 @@ class ArenaUEForge:
     def engine_info(self) -> dict:
         return self._req("GET", "/api/engine")
 
+    # ---- live editor bridge (the REAL Unreal Editor, via runners) ----
+    def editor_sessions(self) -> list:
+        """Runners reporting a live editor (MCP + Python remote-execution status)."""
+        return self._req("GET", "/api/editor/sessions")
+
+    def editor_request(self, kind: str, payload: dict | None = None, runner_id: str | None = None) -> dict:
+        """Queue an editor request: discover | mcp-list-tools | mcp-call | python | screenshot."""
+        body = {"kind": kind, "payload": payload or {}}
+        if runner_id:
+            body["runnerId"] = runner_id
+        return self._req("POST", "/api/editor/request", body)
+
+    def editor_request_status(self, request_id: str) -> dict:
+        return self._req("GET", f"/api/editor/requests/{request_id}")
+
+    def wait_editor_request(self, request_id: str, poll: float = 0.75, timeout: float = 120.0) -> dict:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            r = self.editor_request_status(request_id)
+            if r["status"] in ("succeeded", "failed", "canceled"):
+                return r
+            time.sleep(poll)
+        raise TimeoutError(f"editor request {request_id} did not finish in {timeout}s")
+
+    def editor_discover(self) -> dict:
+        return self.wait_editor_request(self.editor_request("discover")["id"])
+
+    def editor_tools(self) -> list:
+        r = self.wait_editor_request(self.editor_request("mcp-list-tools")["id"])
+        return (r.get("result") or {}).get("tools", [])
+
+    def call_editor_tool(self, tool: str, arguments: dict | None = None) -> dict:
+        """Call any tool on the live editor's Unreal MCP server (tools/call)."""
+        r = self.wait_editor_request(self.editor_request("mcp-call", {"tool": tool, "arguments": arguments or {}})["id"])
+        return r.get("result") or {}
+
+    def run_python_in_editor(self, code: str) -> dict:
+        """Execute Python inside the LIVE editor (UE python remote execution, 'ue_py' protocol)."""
+        r = self.wait_editor_request(self.editor_request("python", {"code": code})["id"])
+        return r.get("result") or {}
+
+    def editor_screenshot(self) -> str:
+        """Capture the editor viewport; returns base64 PNG (from MCP image content)."""
+        r = self.wait_editor_request(self.editor_request("screenshot")["id"])
+        for c in ((r.get("result") or {}).get("response") or {}).get("content", []):
+            if c.get("type") == "image":
+                return c.get("data", "")
+        return ""
+
 
 if __name__ == "__main__":
     import os, sys
@@ -125,3 +174,13 @@ if __name__ == "__main__":
 
     out = forge.download_project(project["id"], f"{project['module']}-UE5.9.zip")
     print(f"downloaded {out} ({out.stat().st_size} bytes) — open it in UE 5.9!")
+
+    print("-- live editor bridge --")
+    sessions = forge.editor_sessions()
+    live = [s for s in sessions if (s.get("editor") or {}).get("online")]
+    if live:
+        print(f"live editor via runner {live[0]['runnerName']}: {((live[0]['editor'] or {}).get('serverInfo') or {}).get('name')}")
+        py = forge.run_python_in_editor('print("hello from the REAL editor")')
+        print(f"python in editor: channel={py.get('channel')} success={(py.get('response') or {}).get('success')}")
+    else:
+        print("no live editor attached — start one + ue-runner.js --mcp-url (see the Live Editor tab)")

@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { McpClient } from './mcp-client.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -25,6 +26,10 @@ const ENGINE = arg('engine') || process.env.ENGINE_ROOT || '';
 const WORKDIR = path.resolve(arg('workdir') || path.join(__dirname, 'runner-work'));
 const ONCE = flag('once');
 const MOCK = flag('mock');
+const MCP_URL = arg('mcp-url') || 'http://127.0.0.1:8000/mcp';
+const PYTHON = arg('python') || 'python3';
+const REMOTE_EXEC_TIMEOUT = Number(arg('editor-timeout') || 20);
+const REMOTE_EXEC_GROUP = arg('remote-exec-group') || '239.0.0.1:6766';
 
 if (!HUB || !TOKEN) {
   console.error('usage: node ue-runner.js --hub <hub-url> --token <runner-token> [--engine /path/to/UE_5.9] [--mock] [--once]');
@@ -80,6 +85,154 @@ function writeFiles(root, files) {
     fs.mkdirSync(path.dirname(fp), { recursive: true });
     fs.writeFileSync(fp, f.content ?? '');
   }
+}
+
+// ---------------- live editor bridge (real Unreal Editor) ----------------
+// Talks to a LIVE editor on this machine:
+//   - Unreal MCP  (streamable HTTP JSON-RPC, default http://127.0.0.1:8000/mcp)
+//   - Python remote execution (runner/remote_exec.py, UDP "ue_py" protocol)
+let cachedMcp = null;
+let cachedTools = null;
+
+async function getMcp({ fresh = false } = {}) {
+  if (cachedMcp && !fresh) return cachedMcp;
+  const client = new McpClient(MCP_URL, { clientName: 'arena-ue-forge-runner', clientVersion: '1.0.0' });
+  await client.initialize();
+  cachedMcp = client;
+  return client;
+}
+
+async function probeEditor({ withTools = false } = {}) {
+  try {
+    const mcp = await getMcp({ fresh: true });
+    const probe = await mcp.probe({ withTools });
+    if (withTools) cachedTools = probe.tools;
+    probe.remoteExec = await probeRemoteExec().catch(() => ({ available: false }));
+    return probe;
+  } catch (err) {
+    return { online: false, url: MCP_URL, error: String(err.message || err) };
+  }
+}
+
+function probeRemoteExec() {
+  return new Promise((resolve) => {
+    const child = spawn(PYTHON, [path.join(__dirname, 'remote_exec.py'), '--discover-only', '--timeout', '3', '--group', REMOTE_EXEC_GROUP], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    child.stdout.on('data', (b) => { out += b; });
+    child.on('error', () => resolve({ available: false }));
+    child.on('close', () => {
+      try {
+        const j = JSON.parse(out.trim() || '{}');
+        resolve({ available: !!j.success, editor: j.editor || null });
+      } catch {
+        resolve({ available: false });
+      }
+    });
+  });
+}
+
+function runRemoteExec(code) {
+  return new Promise((resolve) => {
+    const child = spawn(PYTHON, [
+      path.join(__dirname, 'remote_exec.py'),
+      '--code', code,
+      '--timeout', String(REMOTE_EXEC_TIMEOUT),
+      '--exec-mode', 'execute_file',
+      '--group', REMOTE_EXEC_GROUP,
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let errOut = '';
+    child.stdout.on('data', (b) => { out += b; });
+    child.stderr.on('data', (b) => { errOut += b; });
+    child.on('error', (err) => resolve({ success: false, result: String(err), output: [] }));
+    child.on('close', () => {
+      try {
+        resolve(JSON.parse(out.trim() || '{}'));
+      } catch {
+        resolve({ success: false, result: out || errOut || 'remote_exec produced no output', output: [] });
+      }
+    });
+  });
+}
+
+async function ensureTools() {
+  const mcp = await getMcp();
+  if (!cachedTools) cachedTools = await mcp.listAllTools();
+  return { mcp, tools: cachedTools };
+}
+
+function findToolByPatterns(tools, patterns) {
+  for (const re of patterns) {
+    const hit = tools.find((t) => re.test(t.name));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+async function executeEditorRequest(req) {
+  const { kind, payload = {} } = req;
+  const result = { kind, url: MCP_URL, ts: new Date().toISOString() };
+
+  if (kind === 'discover') {
+    const probe = await probeEditor({ withTools: true });
+    result.probe = probe;
+    return { status: probe.online || (probe.remoteExec && probe.remoteExec.available) ? 'succeeded' : 'failed', result };
+  }
+
+  if (kind === 'mcp-list-tools') {
+    const { tools } = await ensureTools();
+    result.tools = tools;
+    result.toolCount = tools.length;
+    return { status: 'succeeded', result };
+  }
+
+  if (kind === 'mcp-call') {
+    const { mcp } = await ensureTools();
+    const toolName = payload.tool || payload.name;
+    if (!toolName) return { status: 'failed', result, error: 'payload.tool required' };
+    const callResult = await mcp.callTool(toolName, payload.arguments || payload.args || {});
+    result.tool = toolName;
+    result.response = callResult;
+    return { status: 'succeeded', result };
+  }
+
+  if (kind === 'python') {
+    const code = payload.code || '';
+    if (!code) return { status: 'failed', result, error: 'payload.code required' };
+    // Preferred: UE python remote execution — executes in the LIVE editor, full unreal module.
+    const remote = await runRemoteExec(code);
+    if (remote && (remote.success || remote.editor)) {
+      result.channel = 'python-remote-execution';
+      result.response = remote;
+      return { status: remote.success ? 'succeeded' : 'failed', result, error: remote.success ? null : remote.result };
+    }
+    // Fallback: an editor MCP python tool, if one exists.
+    const { mcp, tools } = await ensureTools();
+    const pyTool = findToolByPatterns(tools, [/execute_python/i, /python_execute/i, /run_python/i, /python/i, /exec.*script/i]);
+    if (pyTool) {
+      const callResult = await mcp.callTool(pyTool.name, { code, command: code, script: code, source: code });
+      result.channel = `mcp:${pyTool.name}`;
+      result.response = callResult;
+      return { status: 'succeeded', result };
+    }
+    return { status: 'failed', result, error: 'no editor channel available (remote execution off, no python MCP tool)' };
+  }
+
+  if (kind === 'screenshot') {
+    const { mcp, tools } = await ensureTools();
+    const shotTool = findToolByPatterns(tools, [/screenshot/i, /viewport.*capture/i, /capture.*viewport/i, /scene.*capture/i]);
+    if (!shotTool) {
+      return { status: 'failed', result, error: 'no screenshot/viewport tool exposed by the editor toolsets (enable SceneCaptureToolset / AllToolsets)' };
+    }
+    const callResult = await mcp.callTool(shotTool.name, payload.arguments || {});
+    result.tool = shotTool.name;
+    result.response = callResult;
+    return { status: 'succeeded', result };
+  }
+
+  return { status: 'failed', result, error: `unknown kind "${kind}"` };
 }
 
 async function executeJob(job) {
@@ -151,14 +304,40 @@ async function executeJob(job) {
 
 async function main() {
   log(`Arena UE Forge runner → ${HUB}`);
-  log(`engine: ${MOCK ? '(mock mode)' : ENGINE || '(unset!)'}`);
+  log(`engine: ${MOCK ? '(mock mode)' : ENGINE || '(unset!)'} | live editor MCP: ${MCP_URL}`);
   log(`workdir: ${WORKDIR}`);
   fs.mkdirSync(WORKDIR, { recursive: true });
 
   while (true) {
     try {
-      await hub('/api/runner/heartbeat', { method: 'POST', body: '{}' }).catch(() => {});
-      const { job } = await hub('/api/runner/jobs');
+      // heartbeat + live-editor probe
+      const editorState = await probeEditor({ withTools: false }).catch(() => ({ online: false, url: MCP_URL }));
+      await hub('/api/runner/heartbeat', {
+        method: 'POST',
+        body: JSON.stringify({ editor: editorState, mcpUrl: MCP_URL }),
+      }).catch(() => {});
+
+      // live-editor requests first (they are interactive)
+      const { requests = [] } = await hub('/api/runner/editor-requests').catch(() => ({ requests: [] }));
+      let didEditorWork = false;
+      for (const req of requests) {
+        didEditorWork = true;
+        log(`editor request ${req.id}: ${req.kind}`);
+        let out;
+        try {
+          out = await executeEditorRequest(req);
+        } catch (err) {
+          out = { status: 'failed', result: null, error: String(err.message || err) };
+        }
+        await hub(`/api/runner/editor-requests/${req.id}/result`, {
+          method: 'POST',
+          body: JSON.stringify({ status: out.status, result: out.result ?? null, error: out.error ?? null }),
+        }).catch(() => {});
+        log(`editor request ${req.id}: ${out.status}${out.error ? ` (${out.error})` : ''}`);
+      }
+
+      // background job queue
+      const { job } = await hub('/api/runner/jobs').catch(() => ({ job: null }));
       if (job) {
         log(`picked job ${job.id}: ${job.name}`);
         let payload;
@@ -171,11 +350,11 @@ async function main() {
         await hub(`/api/runner/jobs/${job.id}/result`, { method: 'POST', body: JSON.stringify(payload) });
         log(`reported job ${job.id}: ${payload.status}`);
         if (ONCE) break;
-      } else if (ONCE) {
-        log('queue empty — exiting (--once)');
+      } else if (ONCE && !didEditorWork) {
+        log('queues empty — exiting (--once)');
         break;
       } else {
-        await new Promise((r) => setTimeout(r, 3000));
+        await new Promise((r) => setTimeout(r, didEditorWork ? 300 : 3000));
       }
     } catch (err) {
       log('poll error:', String(err.message || err));
